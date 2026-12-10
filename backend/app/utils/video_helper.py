@@ -1,5 +1,7 @@
 import shutil
+import logging
 from pathlib import Path
+from typing import Optional
 
 from dotenv import load_dotenv
 import subprocess
@@ -11,10 +13,15 @@ BACKEND_PORT= os.getenv("BACKEND_PORT", 8483)
 
 BACKEND_BASE_URL = f"{api_path}:{BACKEND_PORT}"
 
-from typing import Optional
+logger = logging.getLogger(__name__)
+
+
 def generate_screenshot(video_path: str, output_dir: str, timestamp: int, index: int) -> str:
     """
     使用 ffmpeg 生成截图，返回生成图片路径
+
+    失败必须抛异常：历史实现忽略 returncode 直接返回路径，坏图会被写进笔记，
+    用户看到的是「图片裂了」而不是「截图失败」。
     """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -32,11 +39,12 @@ def generate_screenshot(video_path: str, output_dir: str, timestamp: int, index:
         "-y"
     ]
 
-    print("Running command:", command)
     result = subprocess.run(command, capture_output=True, text=True)
 
-    if result.returncode != 0:
-        print("ffmpeg failed:", result.stderr)
+    if result.returncode != 0 or not output_path.exists():
+        stderr_tail = (result.stderr or "").strip()[-500:]
+        logger.error("ffmpeg 截图失败 (ts=%s, index=%s): %s", timestamp, index, stderr_tail)
+        raise RuntimeError(f"截图失败：时间戳 {timestamp}s")
 
     return str(output_path)
 

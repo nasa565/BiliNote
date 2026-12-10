@@ -1,10 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
-import { askChat, getChatStatus, indexChatTask, type ChatMessage } from '~/logic/api'
+import { askChatStream, getChatStatus, indexChatTask, type ChatMessage } from '~/logic/api'
 import { settings } from '~/logic/storage'
 
 const props = defineProps<{ taskId: string }>()
+
+/**
+ * 随请求上传的历史条数上限。
+ * 必须与后端 chat_service.MAX_HISTORY_MESSAGES（=20）一致：
+ * AskRequest.history 带 max_length 校验，超限直接 422 而非截断。
+ */
+const MAX_CHAT_HISTORY = 20
 
 const md = new MarkdownIt({ html: false, linkify: true, breaks: true })
 
@@ -14,6 +21,10 @@ const sending = ref(false)
 const indexState = ref<'idle' | 'indexing' | 'indexed' | 'failed' | 'unknown'>('unknown')
 const error = ref('')
 const scrollEl = ref<HTMLElement | null>(null)
+// 流式输出：正文边收边渲染，工具调用时先给个提示
+const streamingText = ref('')
+const toolHint = ref('')
+let streamCtl: AbortController | null = null
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 
 const ready = computed(() => indexState.value === 'indexed')
@@ -58,25 +69,42 @@ async function send() {
   messages.value.push({ role: 'user', content: question })
   await scrollDown()
   sending.value = true
+  streamingText.value = ''
+  toolHint.value = ''
+  streamCtl = new AbortController()
   try {
-    const res = await askChat({
+    const answer = await askChatStream({
       task_id: props.taskId,
       question,
-      history: messages.value.slice(0, -1),
+      // 后端 AskRequest.history 有 max_length=20 校验，超限直接 422。
+      // 只传最近 MAX_CHAT_HISTORY 条（去掉刚 push 的本轮提问）。
+      history: messages.value.slice(0, -1).slice(-MAX_CHAT_HISTORY),
       provider_id: settings.value.providerId,
       model_name: settings.value.modelName,
-    }) as { answer?: string, content?: string, message?: string } | string
-    const reply = typeof res === 'string'
-      ? res
-      : (res.answer ?? res.content ?? res.message ?? JSON.stringify(res))
-    messages.value.push({ role: 'assistant', content: reply })
+    }, {
+      onDelta: (text) => {
+        streamingText.value += text
+        scrollDown()
+      },
+      onTool: (name) => {
+        toolHint.value = name
+        scrollDown()
+      },
+      signal: streamCtl.signal,
+    })
+    messages.value.push({ role: 'assistant', content: answer || streamingText.value || '（模型没有返回内容）' })
     await scrollDown()
   }
   catch (e) {
+    if ((e as Error).name === 'AbortError')
+      return
     messages.value.push({ role: 'assistant', content: `❌ 调用失败：${(e as Error).message}` })
   }
   finally {
     sending.value = false
+    streamingText.value = ''
+    toolHint.value = ''
+    streamCtl = null
   }
 }
 
@@ -99,6 +127,7 @@ onMounted(ensureIndexed)
 onUnmounted(() => {
   if (pollTimer)
     clearTimeout(pollTimer)
+  streamCtl?.abort()
 })
 </script>
 
@@ -135,7 +164,18 @@ onUnmounted(() => {
           <div v-else class="whitespace-pre-wrap break-words">{{ m.content }}</div>
         </div>
       </div>
-      <div v-if="sending" class="text-xs text-gray-500 italic">思考中…</div>
+      <div v-if="sending" class="text-sm">
+        <div class="inline-block max-w-[90%] px-3 py-2 rounded bg-gray-100 text-gray-800">
+          <div
+            v-if="streamingText"
+            v-html="md.render(streamingText)"
+            class="prose prose-sm max-w-none"
+          />
+          <div v-else class="text-xs text-gray-500 italic">
+            {{ toolHint ? `正在查询：${toolHint}…` : '思考中…' }}
+          </div>
+        </div>
+      </div>
     </div>
 
     <footer class="border-t p-2 flex gap-2">

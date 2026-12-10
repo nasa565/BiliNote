@@ -78,16 +78,39 @@ def _install_stubs():
     sys.modules["app.utils.path_helper"] = path_helper_mod
 
 
+# 这些键会被 _install_stubs 覆盖；加载完必须还原，否则会把「假 app 包」
+# 留在 sys.modules 里，后续用例（如 test_ydl_retry_opts）真实 import app.* 时直接崩。
+_STUB_MODULE_KEYS = (
+    "app",
+    "app.utils",
+    "app.utils.logger",
+    "app.utils.path_helper",
+    "PIL",
+    "PIL.Image",
+    "PIL.ImageDraw",
+    "PIL.ImageFont",
+    "ffmpeg",
+)
+
+
 def _load_video_reader_module():
+    saved = {key: sys.modules.get(key) for key in _STUB_MODULE_KEYS}
     _install_stubs()
-    root = pathlib.Path(__file__).resolve().parents[1]
-    module_path = root / "app" / "utils" / "video_reader.py"
-    spec = importlib.util.spec_from_file_location("video_reader", module_path)
-    if spec is None or spec.loader is None:
-        raise ImportError("video_reader module spec not found")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    try:
+        root = pathlib.Path(__file__).resolve().parents[1]
+        module_path = root / "app" / "utils" / "video_reader.py"
+        spec = importlib.util.spec_from_file_location("video_reader", module_path)
+        if spec is None or spec.loader is None:
+            raise ImportError("video_reader module spec not found")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        for key, module in saved.items():
+            if module is None:
+                sys.modules.pop(key, None)
+            else:
+                sys.modules[key] = module
 
 
 video_reader_module = _load_video_reader_module()

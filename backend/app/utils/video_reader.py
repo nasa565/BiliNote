@@ -2,7 +2,9 @@ import base64
 import hashlib
 import os
 import re
+import shutil
 import subprocess
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import ffmpeg
 from PIL import Image, ImageDraw, ImageFont
@@ -11,6 +13,13 @@ from app.utils.logger import get_logger
 from app.utils.path_helper import get_app_dir
 
 logger = get_logger(__name__)
+
+# 一次任务最多产出多少张网格图（每张 base64 后约 1MB，直接决定内存与请求体积）
+MAX_GRIDS = int(os.getenv("MAX_VIDEO_GRIDS", "40"))
+# 是否保留中间帧/网格文件（默认关闭，生成完就删）
+KEEP_FRAMES = os.getenv("KEEP_VIDEO_FRAMES", "false").lower() == "true"
+
+
 class VideoReader:
     def __init__(self,
                  video_path: str,
@@ -22,17 +31,24 @@ class VideoReader:
                  save_quality=90,
                  font_path="fonts/arial.ttf",
                  frame_dir=None,
-                 grid_dir=None):
+                 grid_dir=None,
+                 max_grids: int | None = None):
         self.video_path = video_path
-        self.grid_size = grid_size
+        self.grid_size = tuple(grid_size)
         self.frame_interval = frame_interval
         self.dedupe_enabled = dedupe_enabled
         self.unit_width = unit_width
         self.unit_height = unit_height
         self.save_quality = save_quality
-        self.frame_dir = frame_dir or get_app_dir("output_frames")
-        self.grid_dir = grid_dir or get_app_dir("grid_output")
-        print(f"视频路径：{video_path}",self.frame_dir,self.grid_dir)
+        self.max_grids = MAX_GRIDS if max_grids is None else max(1, int(max_grids))
+
+        # 默认目录改成「每个任务一个子目录」：历史实现固定在 output_frames/，
+        # 一次 run() 会清空整个目录，两个任务并发时会互相删帧。
+        run_id = uuid.uuid4().hex[:12]
+        self._owns_frame_dir = frame_dir is None
+        self._owns_grid_dir = grid_dir is None
+        self.frame_dir = frame_dir or os.path.join(get_app_dir("output_frames"), run_id)
+        self.grid_dir = grid_dir or os.path.join(get_app_dir("grid_output"), run_id)
         self.font_path = font_path
 
     @staticmethod
@@ -42,6 +58,7 @@ class VideoReader:
             for chunk in iter(lambda: f.read(8192), b""):
                 hasher.update(chunk)
         return hasher.hexdigest()
+
 
     def format_time(self, seconds: float) -> str:
         mm = int(seconds // 60)
@@ -145,39 +162,45 @@ class VideoReader:
         return base64_images
 
     def run(self)->list[str]:
-        logger.info("开始提取视频帧...")
+        logger.info("开始提取视频帧: %s", self.video_path)
         try:
-            # 确保目录存在
-            print(self.frame_dir,self.grid_dir)
             os.makedirs(self.frame_dir, exist_ok=True)
             os.makedirs(self.grid_dir, exist_ok=True)
-            #清空帧文件夹
+            # 清空残留帧/网格（目录已按任务隔离，不会误删别人的产物）
             for file in os.listdir(self.frame_dir):
                 if file.startswith("frame_"):
                     os.remove(os.path.join(self.frame_dir, file))
-            print(self.frame_dir,self.grid_dir)
-            #清空网格文件夹
             for file in os.listdir(self.grid_dir):
                 if file.startswith("grid_"):
                     os.remove(os.path.join(self.grid_dir, file))
-            print(self.frame_dir,self.grid_dir)
+
             self.extract_frames()
-            print("2#3",self.frame_dir,self.grid_dir)
             logger.info("开始拼接网格图...")
             image_paths = []
             groups = self.group_images()
+            unit = self.grid_size[0] * self.grid_size[1]
             for idx, group in enumerate(groups, start=1):
-                if len(group) < self.grid_size[0] * self.grid_size[1]:
-                    logger.warning(f"⚠️ 跳过第 {idx} 组，图片不足 {self.grid_size[0] * self.grid_size[1]} 张")
+                if len(image_paths) >= self.max_grids:
+                    logger.warning("已达到网格图上限 %d，其余帧不再拼接", self.max_grids)
+                    break
+                if len(group) < unit:
+                    logger.warning("跳过第 %d 组，图片不足 %d 张", idx, unit)
                     continue
                 out_path = self.concat_images(group, f"grid_{idx}")
                 image_paths.append(out_path)
 
-            logger.info("📤 开始编码图像...")
+            logger.info("开始编码图像（%d 张）...", len(image_paths))
             urls = self.encode_images_to_base64(image_paths)
             return urls
         except Exception as e:
-            logger.error(f"发生错误：{str(e)}")
+            logger.error("视频帧处理失败: %s", e)
             raise ValueError("视频处理失败")
+        finally:
+            # 中间文件不保留：base64 已在内存里，磁盘上再留一份只是占空间
+            if not KEEP_FRAMES:
+                if self._owns_frame_dir:
+                    shutil.rmtree(self.frame_dir, ignore_errors=True)
+                if self._owns_grid_dir:
+                    shutil.rmtree(self.grid_dir, ignore_errors=True)
 
 

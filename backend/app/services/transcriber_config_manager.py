@@ -1,7 +1,26 @@
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Optional, Dict, Any
+
+_LOCK = threading.Lock()
+
+
+def _atomic_write_json(path: Path, data, mode: int | None = None) -> None:
+    """原子写 JSON：先写临时文件再 replace，避免半截文件把下一次读取搞崩。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    if mode is not None:
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+    os.replace(tmp, path)
 
 
 class TranscriberConfigManager:
@@ -21,8 +40,7 @@ class TranscriberConfigManager:
             return {}
 
     def _write(self, data: Dict[str, Any]):
-        with self.path.open("w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        _atomic_write_json(self.path, data)
 
     def get_config(self) -> Dict[str, Any]:
         """获取当前转写器配置，fallback 到环境变量默认值。
@@ -49,11 +67,12 @@ class TranscriberConfigManager:
         whisper_model_size: Optional[str] = None,
     ) -> Dict[str, Any]:
         """更新转写器配置并持久化。"""
-        data = self._read()
-        data["transcriber_type"] = transcriber_type
-        if whisper_model_size is not None:
-            data["whisper_model_size"] = whisper_model_size
-        self._write(data)
+        with _LOCK:
+            data = self._read()
+            data["transcriber_type"] = transcriber_type
+            if whisper_model_size is not None:
+                data["whisper_model_size"] = whisper_model_size
+            self._write(data)
         return self.get_config()
 
     def get_transcriber_type(self) -> str:

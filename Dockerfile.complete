@@ -87,6 +87,17 @@ COPY --from=backend-builder /usr/local/bin /usr/local/bin
 COPY ./backend /app/backend
 WORKDIR /app/backend
 
+# 非 root 运行后端：应用进程直接面对用户输入，一旦被拿下不应等于容器 root。
+# nginx/supervisord 仍需 root（绑定 80 端口），只把 [program:backend] 降权。
+#
+# /app/models 是 whisper 模型的落盘位置（见 app/utils/path_helper.get_model_dir），
+# 非 root 运行后整棵 /app 必须可写，否则首次下载模型直接 Permission denied。
+RUN useradd --system --create-home --shell /usr/sbin/nologin --uid 10001 app \
+    && mkdir -p /app/backend/data /app/backend/config /app/backend/logs \
+                /app/backend/static /app/backend/uploads /app/backend/note_results \
+                /app/models/whisper /app/models/mlx-whisper \
+    && chown -R app:app /app
+
 # 复制前端静态文件到 nginx
 COPY --from=frontend-builder /tmp/frontend/dist /usr/share/nginx/html
 
@@ -122,6 +133,8 @@ priority=10
 [program:backend]
 command=python main.py
 directory=/app/backend
+; 后端以非 root 用户运行（文件已在上方 chown 给 app）
+user=app
 stdout_logfile=/var/log/supervisor/backend.log
 stderr_logfile=/var/log/supervisor/backend.log
 autorestart=true

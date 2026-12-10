@@ -28,4 +28,9 @@ RUN pip install --no-cache-dir -i ${PIP_INDEX} -r requirements.txt
 # 再复制应用代码（频繁变动不影响 pip 缓存层）
 COPY ./backend /app
 
+# 说明：本镜像不切 USER —— docker-compose 会把宿主机的 ./backend 以 bind mount 覆盖 /app，
+# 容器内用户与宿主机 uid 不一致时会出现「写入 bili_note.db / config 权限拒绝」。
+# 需要降权部署时请自行传 --user 并确保挂载目录可写；
+# 一体化镜像（Dockerfile.complete，无 bind mount）已把后端跑在非 root 的 app 用户下。
+
 CMD ["python", "main.py"]

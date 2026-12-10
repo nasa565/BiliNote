@@ -16,6 +16,7 @@
 """
 import json
 import os
+import re
 from pathlib import Path
 from typing import Dict, List
 
@@ -48,10 +49,16 @@ def is_local_target(target: str) -> bool:
 
     HF repo_id 形如 'Org/Name'（恰一个斜杠、无前导斜杠、非已存在目录）。
     本地路径：绝对路径 / 以 . 或 ~ 开头 / 已存在的目录。
+
+    跨平台判定：Windows 上 `os.path.isabs("/abs/path")` 为 False，但用户在
+    Linux/macOS 上写好的配置（或 WSL 路径）在 Windows 端打开时也应识别为本地路径，
+    因此额外识别前导斜杠与盘符。
     """
     if not target:
         return False
-    if os.path.isabs(target) or target.startswith(".") or target.startswith("~"):
+    if target.startswith(("/", "\\", ".", "~")):
+        return True
+    if os.path.isabs(target) or re.match(r"^[A-Za-z]:[\\/]", target):
         return True
     return os.path.isdir(target)
 

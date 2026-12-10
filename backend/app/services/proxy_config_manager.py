@@ -1,7 +1,26 @@
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+_LOCK = threading.Lock()
+
+
+def _atomic_write_json(path: Path, data, mode: int | None = None) -> None:
+    """原子写 JSON：先写临时文件再 replace，避免半截文件把下一次读取搞崩。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    if mode is not None:
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+    os.replace(tmp, path)
 
 
 class ProxyConfigManager:
@@ -26,8 +45,7 @@ class ProxyConfigManager:
             return {}
 
     def _write(self, data: Dict[str, Any]):
-        with self.path.open("w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        _atomic_write_json(self.path, data)
 
     def get_config(self) -> Dict[str, Any]:
         data = self._read()
@@ -37,11 +55,12 @@ class ProxyConfigManager:
         }
 
     def update_config(self, enabled: bool, url: Optional[str] = None) -> Dict[str, Any]:
-        data = self._read()
-        data["enabled"] = bool(enabled)
-        if url is not None:
-            data["url"] = url.strip()
-        self._write(data)
+        with _LOCK:
+            data = self._read()
+            data["enabled"] = bool(enabled)
+            if url is not None:
+                data["url"] = url.strip()
+            self._write(data)
         return self.get_config()
 
     def get_proxy_url(self) -> Optional[str]:

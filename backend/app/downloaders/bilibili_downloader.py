@@ -1,3 +1,4 @@
+import atexit
 import os
 import json
 import logging
@@ -18,6 +19,14 @@ from app.services.cookie_manager import CookieConfigManager
 
 logger = logging.getLogger(__name__)
 
+
+def _purge_cookie_file(path: str) -> None:
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
 # Inject the dm_img_* / web_location risk-control params Bilibili's wbi/playurl
 # gateway now requires; without them the API path returns HTTP 412. See
 # app/downloaders/bilibili_dm_patch.py for details.
@@ -32,7 +41,11 @@ class BilibiliDownloader(Downloader, ABC):
         self._cookiefile = self._write_netscape_cookie_file()
 
     def _write_netscape_cookie_file(self) -> Optional[str]:
-        """将 Cookie 写入 Netscape 格式临时文件，返回文件路径（供 yt-dlp cookiefile 使用）"""
+        """将 Cookie 写入 Netscape 格式临时文件，返回文件路径（供 yt-dlp cookiefile 使用）
+
+        注意：这个文件等价于账号凭证（SESSDATA），必须 0600 且进程退出时清理，
+        否则会以默认 644 长期留在 /tmp。
+        """
         if not self._cookie:
             logger.warning("B站 Cookie 未配置，下载可能失败")
             return None
@@ -41,9 +54,23 @@ class BilibiliDownloader(Downloader, ABC):
             if "=" in pair:
                 key, value = pair.split("=", 1)
                 lines.append(f".bilibili.com\tTRUE\t/\tFALSE\t0\t{key}\t{value}\n")
-        tmp = tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False, encoding='utf-8')
-        tmp.writelines(lines)
-        tmp.close()
+        tmp = tempfile.NamedTemporaryFile(
+            mode='w', suffix='.txt', delete=False, encoding='utf-8',
+            dir=tempfile.gettempdir(), prefix='bilinote-cookie-',
+        )
+        try:
+            tmp.writelines(lines)
+            tmp.close()
+            try:
+                os.chmod(tmp.name, 0o600)
+            except OSError:
+                # Windows 上 chmod 语义有限，忽略即可
+                pass
+        except Exception:
+            tmp.close()
+            raise
+
+        atexit.register(_purge_cookie_file, tmp.name)
         logger.info("已生成 B站 Netscape Cookie 文件: %s (条目: %d)", tmp.name, len(lines) - 1)
         return tmp.name
 

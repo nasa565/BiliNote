@@ -36,32 +36,68 @@ def _load_dotenv_from_multiple_paths():
 
 
 _load_dotenv_from_multiple_paths()
-def check_ffmpeg_exists() -> bool:
+import shutil
+import time
+
+_FFMPEG_CACHE_TTL = 30.0
+_ffmpeg_cache = {"ts": 0.0, "ok": False, "path": None}
+
+
+def _locate_ffmpeg() -> str:
+    """定位 ffmpeg 可执行文件：FFMPEG_BIN_PATH（目录或文件）优先，其次系统 PATH。
+
+    历史实现只遍历 PATH 找 `ffmpeg.exe` 文件名，然后靠裸名 `ffmpeg` 起子进程 ——
+    在 uvicorn 事件循环里探测时 CreateProcess 会因句柄继承失败，明明装了却报 missing。
+    这里改成先定位绝对路径，再用绝对路径探测。
     """
-    检查 ffmpeg 是否可用。优先使用 FFMPEG_BIN_PATH 环境变量指定的路径。
-    """
-    ffmpeg_bin_path = os.getenv("FFMPEG_BIN_PATH")
-    logger.info(f"FFMPEG_BIN_PATH: {ffmpeg_bin_path}")
-    if ffmpeg_bin_path and os.path.isdir(ffmpeg_bin_path):
-        os.environ["PATH"] = ffmpeg_bin_path + os.pathsep + os.environ.get("PATH", "")
-        logger.info(f"使用FFMPEG_BIN_PATH: {ffmpeg_bin_path}")
+    configured = (os.getenv("FFMPEG_BIN_PATH") or "").strip().strip('"')
+    if configured:
+        if os.path.isdir(configured):
+            exe = os.path.join(configured, "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+            # 用户显式配了目录，顺手补进 PATH，供 yt-dlp 等子进程直接调 "ffmpeg"
+            os.environ["PATH"] = configured + os.pathsep + os.environ.get("PATH", "")
+            if os.path.isfile(exe):
+                return exe
+        elif os.path.isfile(configured):
+            return configured
+        else:
+            logger.warning("FFMPEG_BIN_PATH 指向的路径不存在: %s", configured)
+    return shutil.which("ffmpeg")
+
+
+def check_ffmpeg_exists(force: bool = False) -> bool:
+    """ffmpeg 是否可用（结果缓存 30s，避免健康检查每次 fork 子进程）。"""
+    now = time.time()
+    if not force and (now - float(_ffmpeg_cache["ts"] or 0.0)) < _FFMPEG_CACHE_TTL:
+        return bool(_ffmpeg_cache["ok"])
+
+    path = _locate_ffmpeg()
+    ok = False
+    if path:
+        try:
+            subprocess.run(
+                [path, "-version"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+                timeout=10,
+            )
+            ok = True
+        except Exception as exc:
+            # 文件在但起不来：缺依赖 DLL / 无执行权限 / 被杀软拦，把真实原因写进日志
+            logger.warning("ffmpeg 探测失败 (%s): %s: %s", path, type(exc).__name__, exc)
     else:
-        # 遍历系统PATH寻找ffmpeg.exe
-        system_path = os.environ.get("PATH", "")
-        path_dirs = system_path.split(os.pathsep)
-        for path_dir in path_dirs:
-            ffmpeg_exe_path = os.path.join(path_dir, "ffmpeg.exe")
-            if os.path.isfile(ffmpeg_exe_path):
-                os.environ["PATH"] = path_dir + os.pathsep + system_path
-                logger.info(f"在系统PATH中找到ffmpeg: {path_dir}")
-                break
-    try:
-        subprocess.run(["ffmpeg", "-version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        logger.info("ffmpeg 已安装")
-        return True
-    except (FileNotFoundError, OSError, subprocess.CalledProcessError):
-        logger.info("ffmpeg 未安装")
-        return False
+        logger.info("PATH 与 FFMPEG_BIN_PATH 中均未找到 ffmpeg")
+
+    _ffmpeg_cache.update({"ts": now, "ok": ok, "path": path})
+    if ok:
+        logger.info("ffmpeg 可用: %s", path)
+    return ok
+
+
+def ffmpeg_path() -> str:
+    """返回 ffmpeg 绝对路径（找不到时回退裸名，交给子进程自己按 PATH 找）。"""
+    return str(_ffmpeg_cache.get("path") or _locate_ffmpeg() or "ffmpeg")
 
 
 def ensure_ffmpeg_or_raise():

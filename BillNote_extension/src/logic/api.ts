@@ -23,11 +23,37 @@ function backendUrl(): string {
   return (settings.value?.backendUrl || 'http://localhost:8483').replace(/\/$/, '')
 }
 
+/** 后端可选鉴权：配置了 BACKEND_TOKEN 时需要带这个头 */
+export function authHeaders(): Record<string, string> {
+  const token = settings.value?.backendToken
+  return token ? { 'X-Bili-Token': token } : {}
+}
+
+// fetch 默认没有超时：后端卡住或网络半断时，sidepanel 的轮询会永久挂起，
+// 后续 setTimeout 也就再也不会被安排。统一兜一个上限。
+const REQUEST_TIMEOUT_MS = 30_000
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${backendUrl()}${path}`, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-    ...init,
-  })
+  // 注意展开顺序：init 在前，headers 在后，否则调用方传 headers 会把令牌头覆盖掉
+  // 无 body 的 GET 不能带 Content-Type，否则每次都要多一次 CORS 预检往返
+  const hasBody = init?.body !== undefined && init?.body !== null
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS)
+  let res: Response
+  try {
+    res = await fetch(`${backendUrl()}${path}`, {
+      ...init,
+      signal: init?.signal ?? ctrl.signal,
+      headers: {
+        ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
+        ...authHeaders(),
+        ...(init?.headers || {}),
+      },
+    })
+  }
+  finally {
+    clearTimeout(timer)
+  }
   if (!res.ok)
     throw new Error(`HTTP ${res.status}: ${await res.text()}`)
   const body = (await res.json()) as ApiEnvelope<T> | T
@@ -57,9 +83,21 @@ export async function setDownloaderCookie(platform: string, cookie: string): Pro
 }
 
 export async function getDownloaderCookie(platform: string): Promise<string | null> {
-  // 后端：未配置时返回 {code:0, msg:'未找到Cookies', data:null}；配置时 data: {platform, cookie}
+  // 默认只取掩码值（GET 永远返回掩码），避免设置页一打开就把 SESSDATA 明文拉一遍。
+  const data = await request<{ platform: string, cookie: string, masked?: boolean } | null>(
+    `/api/get_downloader_cookie/${encodeURIComponent(platform)}`,
+  )
+  return data?.cookie ?? null
+}
+
+/** 显式读取明文 Cookie（仅编辑场景调用；走 POST + body，不会进 access log） */
+export async function revealDownloaderCookie(platform: string): Promise<string | null> {
   const data = await request<{ platform: string, cookie: string } | null>(
-    `/api/get_downloader_cookie/${platform}`,
+    '/api/reveal_downloader_cookie',
+    {
+      method: 'POST',
+      body: JSON.stringify({ platform }),
+    },
   )
   return data?.cookie ?? null
 }
@@ -103,7 +141,7 @@ export async function addModel(providerId: string, modelName: string): Promise<v
 }
 
 export async function deleteModel(modelId: number | string): Promise<void> {
-  await request(`/api/models/delete/${modelId}`)
+  await request(`/api/models/${modelId}`, { method: 'DELETE' })
 }
 
 // ---- Transcriber ----
@@ -162,6 +200,107 @@ export async function askChat(payload: {
   })
 }
 
+// ---- 流式问答 ----
+export interface AskStreamHandlers {
+  onSources?: (sources: unknown[]) => void
+  onDelta?: (text: string) => void
+  onTool?: (name: string, round: number) => void
+  signal?: AbortSignal
+}
+
+/**
+ * 流式提问（SSE）。返回完整回答文本。
+ * 用 fetch + ReadableStream：EventSource 只支持 GET，带不了 JSON body。
+ */
+export async function askChatStream(
+  payload: {
+    task_id: string
+    question: string
+    history: ChatMessage[]
+    provider_id: string
+    model_name: string
+  },
+  handlers: AskStreamHandlers = {},
+): Promise<string> {
+  const res = await fetch(`${backendUrl()}/api/chat/ask/stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(payload),
+    signal: handlers.signal,
+  })
+
+  // 非法 task_id 会在开流前返回 HTTP 200 + JSON 包，不是 SSE；
+  // 只判断 res.ok 会把错误体当流解析，最后变成「模型没有返回内容」。
+  const contentType = res.headers.get('content-type') || ''
+  if (!res.ok || !res.body || !contentType.includes('text/event-stream')) {
+    let msg = `HTTP ${res.status}`
+    try {
+      const body = await res.json()
+      msg = body?.msg || msg
+    }
+    catch { /* 非 JSON 错误体 */ }
+    throw new Error(msg)
+  }
+
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let buffer = ''
+  let answer = ''
+
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+
+      let sep = buffer.indexOf('\n\n')
+      while (sep !== -1) {
+        const frame = buffer.slice(0, sep)
+        buffer = buffer.slice(sep + 2)
+
+        for (const line of frame.split('\n')) {
+          if (!line.startsWith('data:')) continue
+          const data = line.slice(5).trim()
+          if (!data) continue
+
+          let evt: any
+          try {
+            evt = JSON.parse(data)
+          }
+          catch {
+            continue
+          }
+
+          if (evt.type === 'sources') {
+            handlers.onSources?.(evt.sources || [])
+          }
+          else if (evt.type === 'delta') {
+            const text = evt.text || ''
+            answer += text
+            if (text) handlers.onDelta?.(text)
+          }
+          else if (evt.type === 'tool') {
+            handlers.onTool?.(evt.name || '', evt.round || 1)
+          }
+          else if (evt.type === 'done') {
+            if (!answer && evt.answer) answer = evt.answer
+          }
+          else if (evt.type === 'error') {
+            throw new Error(evt.message || '问答失败')
+          }
+        }
+
+        sep = buffer.indexOf('\n\n')
+      }
+    }
+  }
+  finally {
+    reader.cancel().catch(() => {})
+  }
+
+  return answer
+}
+
 // ---- Monitor ----
 export async function getDeployStatus(): Promise<DeployStatus> {
   return request<DeployStatus>('/api/deploy_status')
@@ -189,7 +328,15 @@ export async function getTaskStatus(taskId: string): Promise<TaskStatusResponse>
   //   成功：{code:0, data:{status, message, task_id, result?}}
   //   任务失败：{code:500, msg:'xxx', data:null}
   // 这里手动拆，把任务失败翻译成 status:'FAILED'，避免 request() 抛错让 UI 收不到状态
-  const res = await fetch(`${backendUrl()}/api/task_status/${taskId}`)
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS)
+  let res: Response
+  try {
+    res = await fetch(`${backendUrl()}/api/task_status/${taskId}`, { headers: authHeaders(), signal: ctrl.signal })
+  }
+  finally {
+    clearTimeout(timer)
+  }
   if (!res.ok)
     throw new Error(`HTTP ${res.status}`)
   const body = (await res.json()) as { code: number, msg: string, data: TaskStatusResponse | null }
@@ -199,8 +346,10 @@ export async function getTaskStatus(taskId: string): Promise<TaskStatusResponse>
 }
 
 export async function ping(): Promise<boolean> {
+  // 存活判定用轻量端点：getProviders 要读库 + 序列化，provider 一多就变慢，
+  // 而且库里没数据时也可能被误判成「后端没起」。
   try {
-    await getProviders()
+    await request('/api/sys_check')
     return true
   }
   catch {

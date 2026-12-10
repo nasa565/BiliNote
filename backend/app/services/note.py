@@ -298,21 +298,15 @@ class NoteGenerator:
         :param platform: 平台标识，需在 SUPPORT_PLATFORM_MAP 中
         :return: 对应的 Downloader 子类实例
         """
-        downloader_cls = SUPPORT_PLATFORM_MAP.get(platform)
-        logger.debug(f"实例化下载器 -  {platform}")
-        instance = None
-        if not downloader_cls:
+        downloader = SUPPORT_PLATFORM_MAP.get(platform)
+        if not downloader:
             logger.error(f"不支持的平台：{platform}")
             raise NoteError(code=NoteErrorEnum.PLATFORM_NOT_SUPPORTED.code,
                             message=NoteErrorEnum.PLATFORM_NOT_SUPPORTED.message)
-        try:
-            instance = downloader_cls
-        except Exception as e:
-            logger.error(f"实例化下载器失败：{e}")
-
-
-        logger.info(f"使用下载器：{downloader_cls.__class__}")
-        return instance
+        # 历史实现写的是 `downloader_cls.__class__`，对实例取 __class__ 得到的是
+        # `<class 'type'>`（实例的类还是类本身），日志里完全看不出用的是哪个下载器。
+        logger.info("使用下载器：%s (platform=%s)", type(downloader).__name__, platform)
+        return downloader
 
     def _update_status(self, task_id: Optional[str], status: Union[str, TaskStatus], message: Optional[str] = None):
         """
@@ -327,7 +321,7 @@ class NoteGenerator:
 
         NOTE_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         status_file = NOTE_OUTPUT_DIR / f"{task_id}.status.json"
-        print(f"写入状态文件: {status_file} 当前状态: {status}")
+        logger.debug("写入状态文件: %s 当前状态: %s", status_file, status)
         data = {"status": status.value if isinstance(status, TaskStatus) else status}
         if message:
             data["message"] = message
@@ -343,7 +337,7 @@ class NoteGenerator:
             # Atomic rename operation
             temp_file.replace(status_file)
 
-            print(f"状态文件写入成功: {status_file}")
+            logger.debug("状态文件写入成功: %s", status_file)
         except Exception as e:
             logger.error(f"写入状态文件失败 (task_id={task_id})：{e}")
             # Try to write error to file directly as fallback
@@ -676,8 +670,8 @@ class NoteGenerator:
                 markdown = markdown.replace(marker, f"![]({img_url})", 1)
             except Exception as exc:
                 logger.error(f"生成截图失败 (timestamp={ts})：{exc}")
-                # self._handle_exception(task_id, exc)
-                return None
+                # 单张失败不影响整篇笔记：保留原标记，继续下一张
+                continue
         return markdown
 
     @staticmethod

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { Bubble, Sender } from '@ant-design/x'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -8,9 +8,25 @@ import { Loader2, Trash2, ChevronDown, ChevronUp, BookOpen, UserRound, Bot, Maxi
 import { toast } from 'react-hot-toast'
 import { useChatStore } from '@/store/chatStore'
 import { useTaskStore } from '@/store/taskStore'
-import { askQuestion, getChatStatus, indexTask, type ChatSource, type IndexStatus } from '@/services/chat'
+import { askQuestionStream, getChatStatus, indexTask, type ChatSource, type IndexStatus } from '@/services/chat'
 
 type ChatMode = 'half' | 'full'
+
+/**
+ * 随请求上传的历史条数上限。
+ *
+ * 必须与后端 `chat_service.MAX_HISTORY_MESSAGES`（=20）保持一致：
+ * `AskRequest.history` 带 max_length 校验，超限直接返回 422 而不是截断，
+ * 所以前端必须自己先裁剪。改动后端常量时这里要同步。
+ */
+const MAX_CHAT_HISTORY = 20
+
+// 工具名 → 中文提示（流式期间展示「正在查询…」用）
+const TOOL_LABELS: Record<string, string> = {
+  lookup_transcript: '查询转录原文',
+  get_video_info: '获取视频信息',
+  get_note_content: '读取完整笔记',
+}
 
 interface ChatPanelProps {
   taskId: string
@@ -52,6 +68,12 @@ export default function ChatPanel({ taskId, mode, onModeChange }: ChatPanelProps
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
   const [indexStatus, setIndexStatus] = useState<IndexStatus | null>(null)
+  /* 流式输出：文本放在 ref 里累积，按帧 flush 到 state，避免每个 token 都触发一次渲染 */
+  const [streamText, setStreamText] = useState('')
+  const [toolHint, setToolHint] = useState('')
+  const streamBufRef = useRef('')
+  const rafRef = useRef<number | null>(null)
+  const abortRef = useRef<AbortController | null>(null)
 
   const messages = useChatStore(state => state.chatHistory[taskId]) ?? []
   const addMessage = useChatStore(state => state.addMessage)
@@ -63,6 +85,37 @@ export default function ChatPanel({ taskId, mode, onModeChange }: ChatPanelProps
     () => tasks.find(t => t.id === currentTaskId) ?? null,
     [tasks, currentTaskId],
   )
+
+  const flushStream = useCallback(() => {
+    if (rafRef.current !== null) return
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null
+      setStreamText(streamBufRef.current)
+    })
+  }, [])
+
+  const resetStream = useCallback(() => {
+    streamBufRef.current = ''
+    setStreamText('')
+    setToolHint('')
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+  }, [])
+
+  // 组件卸载 / 切换任务时中断在途请求，避免流挂在那里
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort()
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
+    abortRef.current?.abort()
+    resetStream()
+  }, [taskId, resetStream])
 
   // 检查索引状态，未索引时自动触发，indexing 时轮询
   useEffect(() => {
@@ -113,28 +166,57 @@ export default function ChatPanel({ taskId, mode, onModeChange }: ChatPanelProps
       addMessage(taskId, { role: 'user', content: question })
       setInput('')
       setLoading(true)
+      resetStream()
+
+      const controller = new AbortController()
+      abortRef.current = controller
+      streamBufRef.current = ''
+      let sources: ChatSource[] = []
 
       try {
-        const history = messages.map(m => ({ role: m.role, content: m.content }))
-        const res = await askQuestion({
-          task_id: taskId,
-          question,
-          history,
-          provider_id: providerId,
-          model_name: modelName,
-        })
-        addMessage(taskId, {
-          role: 'assistant',
-          content: res.answer,
-          sources: res.sources,
-        })
-      } catch {
-        toast.error('问答请求失败')
+        // 后端 AskRequest.history 有 max_length 约束（= chat_service.MAX_HISTORY_MESSAGES），
+        // 超限直接 422。历史实现传全量 messages，第 11 轮对话起必然被拒。
+        // 只保留最近 MAX_CHAT_HISTORY 条，与服务端实际消费的窗口一致。
+        const history = messages
+          .slice(-MAX_CHAT_HISTORY)
+          .map(m => ({ role: m.role, content: m.content }))
+        const answer = await askQuestionStream(
+          {
+            task_id: taskId,
+            question,
+            history,
+            provider_id: providerId,
+            model_name: modelName,
+          },
+          {
+            onSources: s => { sources = s },
+            onDelta: text => {
+              streamBufRef.current += text
+              flushStream()
+            },
+            onTool: name => setToolHint(`正在${TOOL_LABELS[name] ?? name}…`),
+            signal: controller.signal,
+          },
+        )
+
+        const finalText = answer || streamBufRef.current
+        if (finalText) {
+          addMessage(taskId, { role: 'assistant', content: finalText, sources })
+        } else {
+          toast.error('模型没有返回内容')
+        }
+      } catch (e: any) {
+        // 用户主动切任务/关面板会 abort，不是错误
+        if (e?.name === 'AbortError') return
+        console.error('问答失败', e)
+        toast.error(e?.message || '问答请求失败')
       } finally {
         setLoading(false)
+        resetStream()
+        abortRef.current = null
       }
     },
-    [loading, taskId, currentTask, messages, addMessage],
+    [loading, taskId, currentTask, messages, addMessage, flushStream, resetStream],
   )
 
   // 转换为 Bubble.List 的数据格式
@@ -150,16 +232,26 @@ export default function ChatPanel({ taskId, mode, onModeChange }: ChatPanelProps
     }))
 
     if (loading) {
-      items.push({
-        key: 'loading',
-        role: 'ai' as const,
-        content: '思考中...',
-        loading: true,
-      } as any)
+      if (streamText) {
+        // 已经有增量文本：直接渲染，用户边生成边看
+        items.push({
+          key: 'streaming',
+          role: 'ai' as const,
+          content: streamText,
+        } as any)
+      } else {
+        // 还没吐字：显示「思考中」或「正在查询原文…」
+        items.push({
+          key: 'loading',
+          role: 'ai' as const,
+          content: toolHint || '思考中...',
+          loading: true,
+        } as any)
+      }
     }
 
     return items
-  }, [messages, loading])
+  }, [messages, loading, streamText, toolHint])
 
   // Bubble 角色配置
   const roles = useMemo(

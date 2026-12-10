@@ -3,7 +3,7 @@ import os
 import sys
 from app.db.models.providers import Provider
 from app.utils.logger import get_logger
-from app.db.engine import get_engine, Base, get_db
+from app.db.engine import Base, SessionLocal, get_engine
 
 logger = get_logger(__name__)
 
@@ -17,7 +17,7 @@ def get_builtin_providers_path():
 
 
 def seed_default_providers():
-    db = next(get_db())
+    db = SessionLocal()
     try:
         if db.query(Provider).count() > 0:
             logger.info("Providers already exist, skipping seed.")
@@ -50,7 +50,7 @@ def seed_default_providers():
 
 
 def insert_provider(id: str, name: str, api_key: str, base_url: str, logo: str, type_: str, enabled: int = 1):
-    db = next(get_db())
+    db = SessionLocal()
     try:
         provider = Provider(id=id, name=name, api_key=api_key, base_url=base_url, logo=logo, type=type_, enabled=enabled)
         db.add(provider)
@@ -64,7 +64,7 @@ def insert_provider(id: str, name: str, api_key: str, base_url: str, logo: str, 
 
 
 def get_enabled_providers():
-    db = next(get_db())
+    db = SessionLocal()
     try:
         return db.query(Provider).filter_by(enabled=1).all()
     finally:
@@ -72,7 +72,7 @@ def get_enabled_providers():
 
 
 def get_provider_by_name(name: str):
-    db = next(get_db())
+    db = SessionLocal()
     try:
         return db.query(Provider).filter_by(name=name).first()
     finally:
@@ -80,7 +80,7 @@ def get_provider_by_name(name: str):
 
 
 def get_provider_by_id(id: str):
-    db = next(get_db())
+    db = SessionLocal()
     try:
         return db.query(Provider).filter_by(id=id).first()
     finally:
@@ -88,7 +88,7 @@ def get_provider_by_id(id: str):
 
 
 def get_all_providers():
-    db = next(get_db())
+    db = SessionLocal()
     try:
         return db.query(Provider).all()
     finally:
@@ -96,7 +96,7 @@ def get_all_providers():
 
 
 def update_provider(id: str, **kwargs):
-    db = next(get_db())
+    db = SessionLocal()
     try:
         provider = db.query(Provider).filter_by(id=id).first()
         if not provider:
@@ -116,7 +116,7 @@ def update_provider(id: str, **kwargs):
 
 
 def delete_provider(id: str):
-    db = next(get_db())
+    db = SessionLocal()
     try:
         provider = db.query(Provider).filter_by(id=id).first()
         if provider:
